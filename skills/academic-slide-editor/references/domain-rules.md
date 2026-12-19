@@ -1,4 +1,4 @@
-# 学术演示稿修订操作细节（v5.0.0）
+# 学术演示稿修订操作细节（v6.1.0）
 
 ## 1. 局部编辑（`edit_existing`）
 
@@ -7,7 +7,8 @@
 - **多段精简 (`replace_paragraphs`)**：`old` 填该框完整原文，`new` 用 `\n` 分行，按原段落顺序保留层级格式。
 - **原生表格单元格 (`replace_cell`)**：`cell: [row, col]` 从 0 起算（合并格选左上角）；如绑定 CSV 依据，可附 `source: {"source_rel", "key", "equals", "field"}` 做精确行核验。
 - **原位换图 (`replace_image`)**：在旧图框内等比居中替换嵌入式未旋转位图；若原图带裁切需重取全图，显式加 `"reset_crop": true`。
-- **原生图表 (`chart`)**：核对 `expected_labels` 后按 CSV/TSV 列同步更新图表缓存与内嵌 Excel 工作簿；仅在明确需要调整分类、系列或轴范围时开启 `allow_category_change` / `allow_series_rename` / `allow_axis_change`。
+- **免 `body_idx` 正文与同页组合**：页级 `bullets[]` 可省略 `body_idx` 自动定位主正文框（也支持显式 `body_idx` / `body_shape_id`），支持等长更新或按原层级样式增删条数，并可在同一页与 `patches[]` 组合使用。
+- **原生图表 (`update_chart_point` / `chart`)**：单点修订可用 `patches[]` 中 `"operation": "update_chart_point"`（指定 `series`、`category`/`point_index`、可选 `old` 与 `new`）；整表重刷用页级 `chart`（核对 `expected_labels` 按 CSV/TSV 同步）。两者均双向更新图表 `<c:numCache>` 与内嵌 Excel 工作簿，并为柱/条形图自动写入 `invertIfNegative=0` 与 `autoZero` 轴交叉防负值翻转。
 - **讲稿与补页**：省略 `speaker_notes` 保留原页讲稿；末尾新增页使用 `"action": "append"` 并连续编号。
 
 ## 2. 依据锚定与软告警策略

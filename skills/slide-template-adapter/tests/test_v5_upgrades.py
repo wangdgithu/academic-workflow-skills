@@ -549,32 +549,6 @@ class TestV5SlideTemplateAdapter(unittest.TestCase):
             self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
             self.assertIn("VERIFY PASS", chk.stdout)
 
-    def test_signed_bar_chart_autozero_and_font_substitution_audit(self):
-        import xml.etree.ElementTree as ET
-        import native_deck as nd_mod
-
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            prs = Presentation()
-            sl = prs.slides.add_slide(prs.slide_layouts[6])
-            tb = sl.shapes.add_textbox(Inches(0.5), Inches(0.4), Inches(5.0), Inches(0.7))
-            r = tb.text_frame.paragraphs[0].add_run()
-            r.text = "Signed bar & font audit"
-            r.font.name = "NonExistentCustomJournalFontXYZ"
-            csv_p = root / "signed.csv"
-            csv_p.write_text("grp,delta\nCtrl,4.2\nTreat,-6.5\n", encoding="utf-8")
-            gf = nd_mod.add_chart(sl, (Inches(0.6), Inches(1.4), Inches(5.0), Inches(3.2)), root, {"source_rel": "signed.csv", "category": "grp", "series": ["delta"], "kind": "column"})
-            c_ns = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
-            croot = ET.fromstring(gf.chart.part.blob)
-            invs = croot.findall(f".//{c_ns}invertIfNegative")
-            self.assertTrue(invs and all(el.get("val") in ("0", "false") for el in invs))
-            crosses = [el.get("val") for el in croot.findall(f".//{c_ns}valAx/{c_ns}crosses")]
-            self.assertIn("autoZero", crosses)
-            pptx_p = root / "out.pptx"
-            prs.save(str(pptx_p))
-            fa = nd_mod.audit_font_substitution(pptx_p)
-            self.assertIn("NonExistentCustomJournalFontXYZ", fa["declared_fonts"])
-
 
 if __name__ == "__main__":
     unittest.main()

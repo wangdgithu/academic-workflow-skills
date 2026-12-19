@@ -19,8 +19,8 @@ python3 -B benchmarks/run_ablation.py
 安装 SciPy 和 NumPy 后，在技能根目录执行。对照值与当前环境下的直接计算结果分别保存。
 
 ```bash
-python3 -B benchmarks/scipy_check.py .
-python3 -B benchmarks/crosscheck_extended.py .
+python3 -B benchmarks/scipy_check.py ../numeric-02
+python3 -B benchmarks/crosscheck_extended.py ../numeric-02
 ```
 
 这些检查只说明已覆盖样例的表现。材料或运行环境变化后，按[复核指南](../REVIEWER_GUIDE.md)重新检查实际结果。

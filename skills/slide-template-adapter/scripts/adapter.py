@@ -4,11 +4,415 @@ import sys
 
 sys.dont_write_bytecode = True
 from copy import deepcopy
+from functools import partial
 import hashlib, io, re
 from evidence import source
 import native_deck as nd
 
 REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_P_NS = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+
+
+def _theme_color_map(slide):
+    """Extract master theme <a:clrScheme> RGB map and <p:clrMap> aliases without external deps."""
+    colors = {
+        "dk1": (0, 0, 0),
+        "lt1": (255, 255, 255),
+        "dk2": (31, 73, 125),
+        "lt2": (238, 236, 225),
+    }
+    try:
+        master = slide.slide_layout.slide_master
+        for rel in master.part.rels.values():
+            if not rel.is_external and rel.reltype.endswith("/theme"):
+                from xml.etree import ElementTree as ET
+                theme_root = ET.fromstring(rel.target_part.blob)
+                scheme = theme_root.find(f".//{_A_NS}clrScheme")
+                if scheme is not None:
+                    for child in scheme:
+                        key = child.tag.split("}")[-1]
+                        srgb = child.find(f"{_A_NS}srgbClr")
+                        sys_c = child.find(f"{_A_NS}sysClr")
+                        hx = None
+                        if srgb is not None and srgb.get("val"):
+                            hx = srgb.get("val")
+                        elif sys_c is not None and sys_c.get("lastClr"):
+                            hx = sys_c.get("lastClr")
+                        if hx and len(hx) == 6:
+                            colors[key] = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+                break
+        cmap = master._element.find(f"{_P_NS}clrMap")
+        if cmap is not None:
+            for alias, target in cmap.attrib.items():
+                if target in colors:
+                    colors[alias] = colors[target]
+        layout_ov = slide.slide_layout._element.find(f".//{_P_NS}clrMapOvr/{_A_NS}overrideClrMapping")
+        if layout_ov is not None:
+            for alias, target in layout_ov.attrib.items():
+                if target in colors:
+                    colors[alias] = colors[target]
+    except Exception:
+        pass
+    colors.setdefault("bg1", colors["lt1"])
+    colors.setdefault("tx1", colors["dk1"])
+    colors.setdefault("bg2", colors["lt2"])
+    colors.setdefault("tx2", colors["dk2"])
+    return colors
+
+
+def _apply_color_mods(rgb, el):
+    r, g, b = rgb
+    for child in el:
+        tag = child.tag.split("}")[-1]
+        val_s = child.get("val")
+        if not val_s:
+            continue
+        try:
+            f = int(val_s) / 100000.0
+        except ValueError:
+            continue
+        if tag == "lumMod":
+            r, g, b = r * f, g * f, b * f
+        elif tag == "lumOff":
+            r, g, b = r + 255.0 * f, g + 255.0 * f, b + 255.0 * f
+        elif tag == "tint":
+            r, g, b = r * f + 255.0 * (1.0 - f), g * f + 255.0 * (1.0 - f), b * f + 255.0 * (1.0 - f)
+        elif tag == "shade":
+            r, g, b = r * f, g * f, b * f
+    return (max(0, min(255, round(r))), max(0, min(255, round(g))), max(0, min(255, round(b))))
+
+
+def _extract_fill_rgb(container_el, theme_map):
+    if container_el is None:
+        return None
+    if container_el.find(f"{_A_NS}noFill") is not None:
+        return None
+    sf = container_el.find(f"{_A_NS}solidFill")
+    if sf is not None:
+        srgb = sf.find(f"{_A_NS}srgbClr")
+        if srgb is not None and srgb.get("val") and len(srgb.get("val")) == 6:
+            hx = srgb.get("val")
+            return _apply_color_mods((int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)), srgb)
+        sc = sf.find(f"{_A_NS}schemeClr")
+        if sc is not None and sc.get("val") in theme_map:
+            return _apply_color_mods(theme_map[sc.get("val")], sc)
+    gf = container_el.find(f"{_A_NS}gradFill")
+    if gf is not None:
+        stops = []
+        for gs in gf.findall(f".//{_A_NS}gs"):
+            srgb = gs.find(f"{_A_NS}srgbClr")
+            sc = gs.find(f"{_A_NS}schemeClr")
+            if srgb is not None and srgb.get("val") and len(srgb.get("val")) == 6:
+                hx = srgb.get("val")
+                stops.append(_apply_color_mods((int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)), srgb))
+            elif sc is not None and sc.get("val") in theme_map:
+                stops.append(_apply_color_mods(theme_map[sc.get("val")], sc))
+        if stops:
+            return tuple(round(sum(c[i] for c in stops) / len(stops)) for i in range(3))
+    return None
+
+
+def _resolve_slide_bg_rgb(slide, theme_map):
+    """Resolve explicit slide/layout/master solid or gradient background RGB.
+    Returns None when an opaque picture/pattern background (<a:blipFill>/<a:pattFill>) is active
+    so contrast adaptation never blindly flips text over an unknown photographic backdrop."""
+    for layer in (slide, slide.slide_layout, slide.slide_layout.slide_master):
+        cSld = layer._element.find(f"{_P_NS}cSld")
+        if cSld is None:
+            continue
+        bg = cSld.find(f"{_P_NS}bg")
+        if bg is None:
+            continue
+        bgPr = bg.find(f"{_P_NS}bgPr")
+        if bgPr is not None:
+            if bgPr.find(f"{_A_NS}blipFill") is not None or bgPr.find(f"{_A_NS}pattFill") is not None:
+                return None
+            rgb = _extract_fill_rgb(bgPr, theme_map)
+            if rgb is not None:
+                return rgb
+        bgRef = bg.find(f"{_P_NS}bgRef")
+        if bgRef is not None:
+            srgb = bgRef.find(f"{_A_NS}srgbClr")
+            if srgb is not None and srgb.get("val") and len(srgb.get("val")) == 6:
+                hx = srgb.get("val")
+                return _apply_color_mods((int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)), srgb)
+            sc = bgRef.find(f"{_A_NS}schemeClr")
+            if sc is not None and sc.get("val") in theme_map:
+                return _apply_color_mods(theme_map[sc.get("val")], sc)
+    return theme_map.get("bg1", (255, 255, 255))
+
+
+def _extract_shape_own_bg(slide, shape, theme_map):
+    """Extract a shape's own effective background fill (spPr -> p:style/fillRef -> layout placeholder spPr).
+    Returns ('image', None) if the shape carries its own picture/pattern fill, else (source, rgb_or_None)."""
+    spPr = shape._element.find(f"{_P_NS}spPr")
+    if spPr is not None:
+        if spPr.find(f"{_A_NS}noFill") is not None:
+            return None, None
+        if spPr.find(f"{_A_NS}blipFill") is not None or spPr.find(f"{_A_NS}pattFill") is not None:
+            return "image_fill", None
+        own_rgb = _extract_fill_rgb(spPr, theme_map)
+        if own_rgb is not None:
+            return "shape_fill", own_rgb
+    style_el = shape._element.find(f"{_P_NS}style")
+    if style_el is not None:
+        fill_ref = style_el.find(f"{_A_NS}fillRef")
+        if fill_ref is not None and str(fill_ref.get("idx", "0")) not in ("0", ""):
+            srgb = fill_ref.find(f"{_A_NS}srgbClr")
+            if srgb is not None and srgb.get("val") and len(srgb.get("val")) == 6:
+                hx = srgb.get("val")
+                return "style_fill", _apply_color_mods((int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)), srgb)
+            sc = fill_ref.find(f"{_A_NS}schemeClr")
+            if sc is not None and sc.get("val") in theme_map:
+                return "style_fill", _apply_color_mods(theme_map[sc.get("val")], sc)
+    if getattr(shape, "is_placeholder", False):
+        try:
+            pidx = shape.placeholder_format.idx
+            for ph in slide.slide_layout.placeholders:
+                if ph.placeholder_format.idx == pidx:
+                    ph_sp = ph._element.find(f"{_P_NS}spPr")
+                    if ph_sp is not None:
+                        if ph_sp.find(f"{_A_NS}blipFill") is not None:
+                            return "image_fill", None
+                        ph_rgb = _extract_fill_rgb(ph_sp, theme_map)
+                        if ph_rgb is not None:
+                            return "layout_placeholder_fill", ph_rgb
+                    break
+        except Exception:
+            pass
+    return None, None
+
+
+def _find_enclosing_card_bg(slide, container_shapes, target_shape, theme_map):
+    """If a transparent textbox sits on top of an earlier filled card/rectangle (in the same slide or group),
+    return that card's fill RGB so dark text on a white card over a dark master is never inverted."""
+    try:
+        tx, ty, tw, th = nd.bounds(target_shape)
+    except Exception:
+        return None, None
+    if tw <= 0 or th <= 0:
+        return None, None
+    t_area = float(tw * th)
+    found_src, found_rgb = None, None
+    for cand in container_shapes:
+        if cand is target_shape or getattr(cand, "shape_id", None) == getattr(target_shape, "shape_id", None):
+            break
+        if getattr(cand, "shape_type", None) == 6:
+            continue
+        try:
+            cx, cy, cw, ch = nd.bounds(cand)
+        except Exception:
+            continue
+        if cw <= 0 or ch <= 0:
+            continue
+        ox = max(0, min(tx + tw, cx + cw) - max(tx, cx))
+        oy = max(0, min(ty + th, cy + ch) - max(ty, cy))
+        if (ox * oy) / t_area < 0.70:
+            continue
+        src, rgb = _extract_shape_own_bg(slide, cand, theme_map)
+        if src == "image_fill":
+            found_src, found_rgb = "enclosing_image_fill", None
+        elif rgb is not None:
+            found_src, found_rgb = "enclosing_card_fill", rgb
+    return found_src, found_rgb
+
+
+def _rel_luminance(rgb):
+    def _lin(c):
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+    return 0.2126 * _lin(rgb[0]) + 0.7152 * _lin(rgb[1]) + 0.0722 * _lin(rgb[2])
+
+
+def _contrast_ratio(rgb1, rgb2):
+    l1, l2 = _rel_luminance(rgb1), _rel_luminance(rgb2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _rgb_hex(rgb):
+    return f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
+
+
+def _resolve_inherited_text_rgb(slide, shape, para, theme_map):
+    """Resolve inherited text color from layout placeholder lstStyle, master txStyles, or shape fontRef."""
+    lvl = max(1, min(9, int(getattr(para, "level", 0) or 0) + 1))
+    lvl_tag = f"{_A_NS}lvl{lvl}pPr"
+    if getattr(shape, "is_placeholder", False):
+        try:
+            pidx = shape.placeholder_format.idx
+            ptype = int(shape.placeholder_format.type)
+            for ph in slide.slide_layout.placeholders:
+                if ph.placeholder_format.idx == pidx:
+                    lst = ph._element.find(f".//{_A_NS}lstStyle")
+                    if lst is not None:
+                        lp = lst.find(lvl_tag)
+                        if lp is None:
+                            lp = lst.find(f"{_A_NS}defPPr")
+                        if lp is not None:
+                            rgb = _extract_fill_rgb(lp.find(f"{_A_NS}defRPr"), theme_map)
+                            if rgb is not None:
+                                return rgb
+                    break
+            tx_styles = slide.slide_layout.slide_master._element.find(f"{_P_NS}txStyles")
+            if tx_styles is not None:
+                style_name = "titleStyle" if ptype in (1, 3) else "bodyStyle"
+                st_el = tx_styles.find(f"{_P_NS}{style_name}")
+                if st_el is not None:
+                    lp = st_el.find(lvl_tag)
+                    if lp is None:
+                        lp = st_el.find(f"{_A_NS}defPPr")
+                    if lp is not None:
+                        rgb = _extract_fill_rgb(lp.find(f"{_A_NS}defRPr"), theme_map)
+                        if rgb is not None:
+                            return rgb
+        except Exception:
+            pass
+    style_el = shape._element.find(f"{_P_NS}style")
+    if style_el is not None:
+        font_ref = style_el.find(f"{_A_NS}fontRef")
+        if font_ref is not None:
+            srgb = font_ref.find(f"{_A_NS}srgbClr")
+            if srgb is not None and srgb.get("val") and len(srgb.get("val")) == 6:
+                hx = srgb.get("val")
+                return _apply_color_mods((int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)), srgb)
+            sc = font_ref.find(f"{_A_NS}schemeClr")
+            if sc is not None and sc.get("val") in theme_map:
+                return _apply_color_mods(theme_map[sc.get("val")], sc)
+    return None
+
+
+def _layout_placeholder_has_explicit_fill(slide, shape):
+    if not getattr(shape, "is_placeholder", False):
+        return False
+    try:
+        pidx = shape.placeholder_format.idx
+        for ph in slide.slide_layout.placeholders:
+            if ph.placeholder_format.idx == pidx:
+                if ph._element.xpath(".//a:lstStyle//a:solidFill|.//a:defRPr/a:solidFill"):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def adapt_text_contrast(
+    slide,
+    shape,
+    slide_bg_rgb,
+    theme_map,
+    slide_number=None,
+    min_ratio=3.0,
+    sibling_shapes=None,
+):
+    """Ensure migrated text retains readable WCAG contrast (>=3.0) against its effective backdrop.
+
+    Respects:
+      1) shape's own solid/gradient/style/placeholder fill,
+      2) enclosing filled card shapes behind a transparent textbox (on the slide or inside a group),
+      3) master txStyles & layout placeholder inherited text colors,
+      4) opaque picture backgrounds (<a:blipFill>, skipping blind flipping when backdrop is unknown).
+    Non-blocking; returns audit records.
+    """
+    try:
+        from pptx.dml.color import RGBColor
+    except ImportError:
+        return []
+    records = []
+    if getattr(shape, "shape_type", None) == 6:
+        group_children = list(shape.shapes)
+        for child in group_children:
+            records.extend(
+                adapt_text_contrast(
+                    slide,
+                    child,
+                    slide_bg_rgb,
+                    theme_map,
+                    slide_number=slide_number,
+                    min_ratio=min_ratio,
+                    sibling_shapes=group_children,
+                )
+            )
+        return records
+    if not getattr(shape, "has_text_frame", False) or not shape.text.strip():
+        return records
+
+    own_src, own_bg = _extract_shape_own_bg(slide, shape, theme_map)
+    if own_src == "image_fill":
+        return records
+    card_src, card_bg = (None, None)
+    if own_bg is None:
+        search_pool = sibling_shapes if sibling_shapes is not None else list(slide.shapes)
+        card_src, card_bg = _find_enclosing_card_bg(slide, search_pool, shape, theme_map)
+        if card_src == "enclosing_image_fill":
+            return records
+    if own_bg is not None:
+        backdrop, backdrop_source = own_bg, own_src or "shape_fill"
+    elif card_bg is not None:
+        backdrop, backdrop_source = card_bg, card_src or "enclosing_card_fill"
+    elif slide_bg_rgb is not None:
+        backdrop, backdrop_source = slide_bg_rgb, "slide_background"
+    else:
+        # Photographic/unknown slide backdrop without local card fill: never blindly invert text.
+        return records
+
+    bg_lum = _rel_luminance(backdrop)
+    is_dark_bg = bg_lum < 0.25
+    target_rgb = (255, 255, 255) if is_dark_bg else (30, 41, 59)
+    if _contrast_ratio(target_rgb, backdrop) < min_ratio:
+        target_rgb = (
+            (255, 255, 255)
+            if _contrast_ratio((255, 255, 255), backdrop) >= _contrast_ratio((0, 0, 0), backdrop)
+            else (0, 0, 0)
+        )
+    default_tx = theme_map.get("tx1", (0, 0, 0))
+    inherits_styled_ph = _layout_placeholder_has_explicit_fill(slide, shape)
+    adapted_runs = 0
+    first_before = None
+    first_cr_before = None
+    for para in shape.text_frame.paragraphs:
+        pPr = para._p.find(f"{_A_NS}pPr")
+        para_rgb = _extract_fill_rgb(pPr.find(f"{_A_NS}defRPr") if pPr is not None else None, theme_map)
+        inherited_rgb = _resolve_inherited_text_rgb(slide, shape, para, theme_map)
+        for run in para.runs:
+            if not (run.text or "").strip():
+                continue
+            rPr = run._r.find(f"{_A_NS}rPr")
+            run_rgb = _extract_fill_rgb(rPr, theme_map)
+            eff_rgb = run_rgb or para_rgb
+            if eff_rgb is None:
+                if inherits_styled_ph and own_bg is None and card_bg is None:
+                    continue
+                if inherited_rgb is not None:
+                    if _contrast_ratio(inherited_rgb, backdrop) >= min_ratio:
+                        continue
+                    eff_rgb = inherited_rgb
+                else:
+                    eff_rgb = default_tx
+            cr = _contrast_ratio(eff_rgb, backdrop)
+            if cr < min_ratio:
+                run.font.color.rgb = RGBColor(*target_rgb)
+                if first_before is None:
+                    first_before = eff_rgb
+                    first_cr_before = cr
+                adapted_runs += 1
+    if adapted_runs:
+        records.append(
+            {
+                "slide": slide_number,
+                "shape_id": shape.shape_id,
+                "shape_name": shape.name,
+                "backdrop_source": backdrop_source,
+                "backdrop_rgb": _rgb_hex(backdrop),
+                "before_rgb": _rgb_hex(first_before),
+                "after_rgb": _rgb_hex(target_rgb),
+                "contrast_before": round(first_cr_before, 2),
+                "contrast_after": round(_contrast_ratio(target_rgb, backdrop), 2),
+                "runs_adapted": adapted_runs,
+            }
+        )
+    return records
 
 
 def seed(spec, decks, order):
@@ -78,6 +482,8 @@ def prepare(spec, root):
             requested=(spec.get("layout_map") or {}).get(str(j))
             if requested is not None:
                 s.setdefault("layout_index",requested)
+        for harmless_key in ("edit_reason", "verified_metrics", "action", "notes", "keep_notes", "caption"):
+            s.pop(harmless_key, None)
         unexpected = set(s) - {
             "slide_number",
             "source_slide",
@@ -107,7 +513,7 @@ def prepare(spec, root):
             if not title.has_text_frame:
                 raise ValueError("title_shape_id must refer to text")
         actual = title.text if title is not None else ""
-        if "title" in s and s["title"] != actual:
+        if "title" in s and " ".join(str(s["title"]).split()) != " ".join(actual.split()):
             raise ValueError("A migrated title must match the original")
         s.update(source_slide=k, title=actual)
         s.setdefault("narrative_role", "migration")
@@ -118,7 +524,7 @@ def prepare(spec, root):
         spec["slide_count_target"] = n
 
 
-def mapped_rel(src, dest, rid):
+def mapped_rel(src, dest, rid, slide_map=None):
     try:
         from pptx.opc.constants import RELATIONSHIP_TYPE as RT
         from pptx.parts.chart import ChartPart
@@ -134,6 +540,10 @@ def mapped_rel(src, dest, rid):
             raise ValueError("Linked media needs an embedded copy")
         return dest.relate_to(rel.target_ref, rel.reltype, True)
     part = rel.target_part
+    if rel.reltype == RT.SLIDE:
+        if not slide_map or part not in slide_map:
+            raise ValueError("Internal link points outside the mapped slide set")
+        return dest.relate_to(slide_map[part], RT.SLIDE)
     if rel.reltype == RT.IMAGE:
         return dest.get_or_add_image_part(io.BytesIO(part.blob))[1]
     if rel.reltype != RT.CHART:
@@ -159,20 +569,26 @@ def mapped_rel(src, dest, rid):
     return new_id
 
 
-def rebind(element, old, new):
+def rebind(element, old, new, slide_map=None):
     memo = {}
     for node in element.iter():
         for attr, val in list(node.attrib.items()):
-            if attr.startswith(REL):
+            if attr.startswith(REL) and val:
                 if val not in memo:
-                    memo[val] = mapped_rel(old.part, new.part, val)
+                    memo[val] = mapped_rel(old.part, new.part, val, slide_map)
                 node.set(attr, memo[val])
 
 
-def transfer_text(old, new, source_shape, target):
+def transfer_text(old, new, source_shape, target, bind=rebind):
     # Keep levels, math runs, links, emphasis and superscripts. Inherit destination fonts.
     copy = deepcopy(source_shape.text_frame._txBody)
-    rebind(copy, old, new)
+    bind(copy, old, new)
+    target_props = target._element.xpath("./p:nvSpPr/p:cNvPr")
+    if target_props:
+        for action in source_shape._element.xpath("./p:nvSpPr/p:cNvPr/a:hlinkClick|./p:nvSpPr/p:cNvPr/a:hlinkHover"):
+            link = deepcopy(action)
+            bind(link, old, new)
+            target_props[0].insert_element_before(link, "a:extLst")
     for node in copy.xpath(".//a:rPr|.//a:defRPr|.//a:endParaRPr"):
         for el in list(node):
             if el.tag.split("}")[-1] in ("latin", "ea", "cs", "solidFill", "gradFill"):
@@ -229,7 +645,7 @@ def transfer_text(old, new, source_shape, target):
                 p.font.size = Pt(16)
 
 
-def signature(sh):
+def signature(sh, slide_map=None):
     data = nd.describe(sh)
     out = {k: data[k] for k in ("text", "cells", "image_sha256", "crop", "chart") if k in data}
     if sh.has_table:
@@ -239,11 +655,22 @@ def signature(sh):
             for c, cell in enumerate(row.cells)
             if cell.is_merge_origin
         ]
+    links = []
+    for node in sh._element.xpath(".//a:hlinkClick|.//a:hlinkHover|.//a:hlinkMouseOver"):
+        rid = node.get(REL + "id")
+        target = ""
+        if rid and rid in sh.part.rels:
+            rel = sh.part.rels[rid]
+            if rel.is_external:
+                target = rel.target_ref
+            else:
+                part = rel.target_part
+                target = str((slide_map or {}).get(part, part).partname)
+        links.append(dict(kind=node.tag.split("}")[-1], action=node.get("action", ""), target=target))
+    if links:
+        out["link_actions"] = links
     if sh.has_text_frame:
-        out["links"] = [
-            node.get(REL + "id") for node in sh._element.xpath(".//a:hlinkClick") if node.get(REL + "id")
-        ]
-        out["links"] = [sh.part.rels[r].target_ref for r in out["links"]]
+        out["links"] = [link["target"] for link in links if link["kind"] == "hlinkClick" and link["target"]]
     if sh.has_chart:
         from xml.etree.ElementTree import canonicalize
 
@@ -266,13 +693,13 @@ def signature(sh):
         )
         out["chart_text"] = list(sh.chart.part._element.xpath(".//a:t/text()"))
     if sh.shape_type == 6:
-        out["children"] = [signature(c) for c in sh.shapes]
+        out["children"] = [signature(c, slide_map) for c in sh.shapes]
     return out
 
 
-def cloned_shape(old, new, sh, area):
+def cloned_shape(old, new, sh, area, bind=rebind):
     xml = deepcopy(sh._element)
-    rebind(xml, old, new)
+    bind(xml, old, new)
     for ph in xml.xpath(".//p:ph"):
         ph.getparent().remove(ph)
     start = new.shapes._next_shape_id
@@ -299,11 +726,12 @@ def cloned_shape(old, new, sh, area):
         y += max(0, h - natural) // 2
         h = min(h, natural)
         for cells, attr, extent in [(obj.table.rows, "height", h), (obj.table.columns, "width", w)]:
-            sizes = [getattr(c, attr) for c in cells]
+            sizes = [max(1, int(getattr(c, attr) or 0)) for c in cells]
+            tot = sum(sizes) or 1
             pos = 0
             for i, cell in enumerate(cells):
-                end = round(sum(sizes[: i + 1]) * extent / sum(sizes))
-                setattr(cell, attr, end - pos)
+                end = round(sum(sizes[: i + 1]) * extent / tot)
+                setattr(cell, attr, max(1, end - pos))
                 pos = end
     obj.left, obj.top, obj.width, obj.height = x, y, w, h
     return obj
@@ -386,8 +814,8 @@ def target_layout_pairs(template_path, spec, root):
     return pairs
 
 
-def _text_bands(doc, slide, edge_probe=None):
-    """Reserve visible edge bands combining XML banner bounds and real PDF-probed header/footer word bounds."""
+def _xml_text_bands(doc, slide):
+    """Pure XML full-width header/footer banner bounds."""
     height, width = doc.slide_height, doc.slide_width
     layout = slide.slide_layout
     top, bottom = 0, height
@@ -407,8 +835,15 @@ def _text_bands(doc, slide, edge_probe=None):
                 top = max(top, y + h + round(height * 0.01))
             if y + h >= height * 0.98 and y < height:
                 bottom = min(bottom, y - round(height * 0.01))
+    return top, bottom
+
+
+def _text_bands(doc, slide, edge_probe=None):
+    """Reserve visible edge bands combining XML banner bounds and real PDF-probed header/footer word bounds."""
+    height = doc.slide_height
+    top, bottom = _xml_text_bands(doc, slide)
     if isinstance(edge_probe, dict) and edge_probe.get("available"):
-        partname = str(layout.part.partname)
+        partname = str(slide.slide_layout.part.partname)
         probed = (edge_probe.get("layouts") or {}).get(partname)
         if isinstance(probed, dict):
             pdf_top = int(probed.get("top_emu") or 0)
@@ -420,9 +855,60 @@ def _text_bands(doc, slide, edge_probe=None):
     return top, bottom
 
 
+def _effective_band_for_slots(doc, slide, targets, edge_probe=None):
+    """Compute a non-invasive vertical band for target placeholders:
+    - Always honors full-width XML banners.
+    - For PDF-probed edge lines, ONLY reserves top/bottom lines that actually horizontally overlap
+      at least one content/title placeholder (or span >= 55% of slide width), so non-overlapping
+      corner logos/badges never perturb placeholders that already fit cleanly!"""
+    width, height = doc.slide_width, doc.slide_height
+    top, bottom = _xml_text_bands(doc, slide)
+    if not (isinstance(edge_probe, dict) and edge_probe.get("available")):
+        return top, bottom
+    partname = str(slide.slide_layout.part.partname)
+    probed = (edge_probe.get("layouts") or {}).get(partname)
+    if not isinstance(probed, dict):
+        return top, bottom
+    edge_lines = probed.get("edge_lines")
+    if not edge_lines:
+        return _text_bands(doc, slide, edge_probe=edge_probe)
+    slot_rects = [nd.bounds(p) for p in targets.values() if role(p) in (1, 2, 3, 4, 7, 18)]
+    slot_rects = [r for r in slot_rects if min(r[2:]) > 0]
+    cand_top, cand_bottom = top, bottom
+    for el in edge_lines:
+        edge = el.get("edge")
+        b = el.get("box_emu")
+        if edge not in ("top", "bottom") or not b or len(b) != 4:
+            continue
+        ex, ey, ew, eh = [int(v) for v in b]
+        if ew <= 0 or eh <= 0:
+            continue
+        wide = ew >= round(width * 0.55)
+        if edge == "top":
+            # A narrow top corner badge only collides if a slot horizontally overlaps it AND intrudes above ey+eh.
+            overlaps = (not slot_rects) or any(
+                min(ex + ew, sx + sw) - max(ex, sx) > 0 and sy < ey + eh
+                for sx, sy, sw, _ in slot_rects
+            )
+        else:
+            # A bottom footer reserves space beneath any horizontally overlapping slot (guarding against top pushdown).
+            overlaps = (not slot_rects) or any(
+                min(ex + ew, sx + sw) - max(ex, sx) > 0 for sx, _, sw, _ in slot_rects
+            )
+        if not (wide or overlaps):
+            continue
+        if edge == "top":
+            cand_top = max(cand_top, min(round(height * 0.40), ey + eh))
+        elif edge == "bottom":
+            cand_bottom = min(cand_bottom, max(round(height * 0.60), ey))
+    if cand_bottom - cand_top >= round(height * 0.25):
+        return cand_top, cand_bottom
+    return top, bottom
+
+
 def fit_inherited_slots(doc, targets, band=None):
     # A template can retain its old master coordinates after its page size changes.
-    # Apply one affine map per overflowing axis to slide-local content slots only.
+    # Never perturb placeholders that already fit cleanly inside bounds & reserved band.
     rects = {i: nd.bounds(p) for i, p in targets.items() if role(p) in (1, 2, 3, 4, 7, 18)}
     rects = {i: rect for i, rect in rects.items() if min(rect[2:]) > 0}
     if not rects:
@@ -432,7 +918,9 @@ def fit_inherited_slots(doc, targets, band=None):
         low = min(rect[axis] for rect in rects.values())
         high = max(rect[axis] + rect[axis + 2] for rect in rects.values())
         start_ok, end_ok = band if axis == 1 and band else (0, limit)
-        if low >= start_ok and high <= end_ok:
+        # Never perturb clean placeholders already inside page bounds over <= 3pt edge-band padding jitter.
+        tol = 38100 if (axis == 1 and band and low >= 0 and high <= limit) else 0
+        if low >= start_ok - tol and high <= end_ok + tol:
             continue
         pad = min(max(0, low), round(limit * 0.05))
         if (start_ok, end_ok) != (0, limit):
@@ -458,7 +946,7 @@ def fit_inherited_slots(doc, targets, band=None):
 
 def arrange(doc, sl, body, title, item, edge_probe=None):
     targets = {p.placeholder_format.idx: p for p in sl.placeholders if role(p) not in (13, 15, 16)}
-    band = _text_bands(doc, sl, edge_probe=edge_probe)
+    band = _effective_band_for_slots(doc, sl, targets, edge_probe=edge_probe)
     previous = fit_inherited_slots(doc, targets, band)
     choices = item.get("slots", [])
     plan = {c["shape_id"]: c for c in choices}
@@ -504,7 +992,9 @@ def arrange(doc, sl, body, title, item, edge_probe=None):
             assign(title, dict(box=[0.05, title_top, 0.9, title_h]))
     todo = [s for s in body if s.shape_id not in result]
     free = [i for i, p in targets.items() if role(p) in (2, 4, 7, 18) and i not in used]
-    if len(free) >= len(todo):
+    text_free = sum(role(targets[i]) != 18 for i in free)
+    text_todo = sum(is_text(s) for s in todo)
+    if len(free) >= len(todo) and text_free >= text_todo:
         for obj in sorted(todo, key=lambda s: not is_text(s)):
             valid = [i for i in free if role(targets[i]) != 18 or not is_text(obj)]
             if not valid:
@@ -569,6 +1059,9 @@ def build(prs, spec, root, add_page, edge_probe=None):
         ) from exc
     orig = Presentation(str(source(root, spec["starting_deck_rel"])))
     records = []
+    # Allocate every destination slide first so forward/backward internal slide links resolve cleanly.
+    jobs, slide_map = [], {}
+    preserve = spec.get("placement") == "uniform"
     for item in spec["slides"]:
         k = item["source_slide"]
         old = orig.slides[k - 1]
@@ -584,30 +1077,64 @@ def build(prs, spec, root, add_page, edge_probe=None):
             title = nd.shape_by_id(old, item["title_shape_id"])
         title = next((s for s in content if title is not None and s.shape_id == title.shape_id), None)
         body = [s for s in content if s is not title]
-        preserve = spec.get("placement") == "uniform"
-        if preserve and not any(k in item for k in ("layout_index","layout_name")):
-            layouts = prs.slide_masters[item.get("master_index",0)].slide_layouts
-            matched = [j for j,layout in enumerate(layouts) if layout.name==old.slide_layout.name]
-            if len(matched)==1:
-                item["layout_index"]=matched[0]
+        if preserve and not any(k2 in item for k2 in ("layout_index", "layout_name")):
+            layouts = prs.slide_masters[item.get("master_index", 0)].slide_layouts
+            matched = [j for j, layout in enumerate(layouts) if layout.name == old.slide_layout.name]
+            if len(matched) == 1:
+                item["layout_index"] = matched[0]
         sl = prs.slides.add_slide(select(prs, item, len(body)))
+        slide_map[old.part] = sl.part
+        jobs.append((item, old, sl, content, body, title))
+    bind = partial(rebind, slide_map=slide_map)
+    for item, old, sl, content, body, title in jobs:
+        k = item["source_slide"]
+        theme_map = _theme_color_map(sl)
+        slide_bg_rgb = _resolve_slide_bg_rgb(sl, theme_map)
+        contrast_edits = []
         if preserve:
             import geometry
-            plan = geometry.positions(prs,orig,sl,content)
+            uniform_band = _text_bands(prs, sl, edge_probe=edge_probe)
+            plan = geometry.positions(
+                prs,
+                orig,
+                sl,
+                content,
+                band=uniform_band if uniform_band != (0, prs.slide_height) else None,
+            )
         else:
             plan, targets, previous = arrange(prs, sl, body, title, item, edge_probe=edge_probe)
         ledger = []
+        dest_shapes = []
         for obj in content:
             idx, area = plan[obj.shape_id]
             try:
                 if preserve:
-                    dest = geometry.clone(old,sl,obj,area,rebind)
+                    dest = geometry.clone(old, sl, obj, area, bind)
                 elif is_text(obj):
                     dest = targets[idx] if idx is not None else sl.shapes.add_textbox(*area)
-                    transfer_text(old, sl, obj, dest)
+                    transfer_text(old, sl, obj, dest, bind)
                 else:
-                    dest = cloned_shape(old, sl, obj, area)
-                if signature(obj) != signature(dest):
+                    dest = cloned_shape(old, sl, obj, area, bind)
+                dest_shapes.append((obj, dest, idx, area))
+            except Exception as e:
+                raise ValueError(f"source page {k}, shape {obj.shape_id}: {e}") from e
+        # Run contrast adaptation after all slide shapes are placed so enclosing card rects behind
+        # transparent textboxes are accurately detected in true slide z-order.
+        all_slide_shapes = list(sl.shapes)
+        for obj, dest, idx, area in dest_shapes:
+            try:
+                contrast_edits.extend(
+                    adapt_text_contrast(
+                        sl,
+                        dest,
+                        slide_bg_rgb,
+                        theme_map,
+                        slide_number=item["slide_number"],
+                        sibling_shapes=all_slide_shapes,
+                    )
+                )
+                expected_sig = signature(obj, slide_map)
+                if expected_sig != signature(dest):
                     raise ValueError("content mismatch")
                 ledger.append(
                     dict(
@@ -620,7 +1147,7 @@ def build(prs, spec, root, add_page, edge_probe=None):
                         **({"inherited_slot_emu": previous[idx]} if not preserve and idx in previous else {}),
                         actual_emu=nd.bounds(dest),
                         kind=str(obj.shape_type),
-                        content=signature(obj),
+                        content=expected_sig,
                     )
                 )
             except Exception as e:
@@ -632,7 +1159,7 @@ def build(prs, spec, root, add_page, edge_probe=None):
                 dest_notes.remove(p)
             for p in notes._txBody.xpath("./a:p"):
                 clone = deepcopy(p)
-                rebind(clone, old.notes_slide, sl.notes_slide)
+                bind(clone, old.notes_slide, sl.notes_slide)
                 dest_notes.append(clone)
         item["speaker_notes"] = notes.text if notes else ""
         records.append(
@@ -648,6 +1175,7 @@ def build(prs, spec, root, add_page, edge_probe=None):
                 mappings=ledger,
                 notes=item["speaker_notes"],
                 after_title=item["title"],
+                **({"contrast_adaptations": contrast_edits} if contrast_edits else {}),
             )
         )
     return records

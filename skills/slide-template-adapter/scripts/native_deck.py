@@ -304,6 +304,16 @@ def select_layout(doc, item, n):
     if type(mi) != int or not 0 <= mi < len(doc.slide_masters):
         raise ValueError("unknown master")
     layouts = doc.slide_masters[mi].slide_layouts
+    if len(layouts) == 0:
+        raise ValueError("template master has no layouts")
+    if "layout_index" not in item and item.get("layout_name"):
+        want = str(item["layout_name"]).strip()
+        li = next((j for j, l in enumerate(layouts) if l.name == want), None)
+        if li is None:
+            li = next((j for j, l in enumerate(layouts) if l.name.strip().casefold() == want.casefold()), None)
+        if li is None:
+            raise ValueError("unknown layout name: " + want)
+        return layouts[li], li
     li = item.get("layout_index", 0 if n == 1 or len(layouts) == 1 else 1)
     if type(li) != int or not 0 <= li < len(layouts):
         raise ValueError("unknown layout")
@@ -386,7 +396,6 @@ def add_chart(slide, area, root, cfg):
     if is_bar_like:
         for ser in ch.series:
             try:
-                # Keep <c:invertIfNegative val="0"/> so LibreOffice preserves signed bar orientation/fill.
                 ser.invert_if_negative = False
             except Exception:
                 pass
@@ -1016,7 +1025,12 @@ def audit_font_substitution(pptx_path, pdf_path=None):
             for name in zf.namelist():
                 if not name.endswith(".xml"):
                     continue
-                if not (name.startswith("ppt/slides/") or name.startswith("ppt/theme/") or name.startswith("ppt/slideMasters/") or name.startswith("ppt/slideLayouts/")):
+                if not (
+                    name.startswith("ppt/slides/")
+                    or name.startswith("ppt/theme/")
+                    or name.startswith("ppt/slideMasters/")
+                    or name.startswith("ppt/slideLayouts/")
+                ):
                     continue
                 try:
                     root = ET.fromstring(zf.read(name))
@@ -1052,7 +1066,15 @@ def audit_font_substitution(pptx_path, pdf_path=None):
     fc = shutil.which("fc-list")
     if fc:
         try:
-            proc = subprocess.run([fc, ":", "family"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
+            proc = subprocess.run(
+                [fc, ":", "family"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
             if proc.returncode == 0:
                 for line in proc.stdout.splitlines():
                     for fam in line.split(","):
@@ -1090,5 +1112,4 @@ def audit_font_substitution(pptx_path, pdf_path=None):
         "suspected_substitutions": suspected,
         "warnings": advisories,
     }
-
 

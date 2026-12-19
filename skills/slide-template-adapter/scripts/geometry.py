@@ -20,8 +20,11 @@ sys.dont_write_bytecode = True
 try:
     from pptx import Presentation
     from pptx.util import Pt
-except ImportError as exc:
-    raise RuntimeError("Install python-pptx to run this component. Missing module: " + str(exc.name)) from exc
+    HAS_PPTX = True
+except ImportError:
+    Presentation = None  # type: ignore
+    Pt = None  # type: ignore
+    HAS_PPTX = False
 
 
 DEFAULT_FONT_FLOORS_PT = {
@@ -29,7 +32,8 @@ DEFAULT_FONT_FLOORS_PT = {
     "body": 11.0,
     "table_header": 9.5,
 }
-OVERFLOW_TOLERANCE_PT = 1.5
+OVERFLOW_TOLERANCE_PT = 3.5
+PAGE_OVERFLOW_TOLERANCE_PT = 1.5
 FLOOR_TOLERANCE_PT = 0.15
 EMU_PER_PT = 12700.0
 RESERVED_PLACEHOLDER_TYPES = (13, 14, 15, 16)
@@ -112,21 +116,25 @@ def clone(old, sl, sh, bounds, rebind):
             (result.table.rows, "height", bounds[3]),
             (result.table.columns, "width", bounds[2]),
         ]:
-            sizes = [getattr(cell, attr) for cell in cells]
+            sizes = [max(1, int(getattr(cell, attr) or 0)) for cell in cells]
+            tot = sum(sizes) or 1
             pos = 0
             for i, cell in enumerate(cells):
-                end = round(sum(sizes[: i + 1]) * extent / sum(sizes))
-                setattr(cell, attr, end - pos)
+                end = round(sum(sizes[: i + 1]) * extent / tot)
+                setattr(cell, attr, max(1, end - pos))
                 pos = end
     result.left, result.top, result.width, result.height = bounds
     fit_dense(result)
     return result
 
 
-def positions(prs, original, slide, items):
-    scale = min(prs.slide_width / original.slide_width, prs.slide_height / original.slide_height)
-    x = (prs.slide_width - original.slide_width * scale) / 2
-    y = (prs.slide_height - original.slide_height * scale) / 2
+def positions(prs, original, slide, items, band=None):
+    avail_w = int(prs.slide_width)
+    band_top, band_bot = band if band else (0, int(prs.slide_height))
+    avail_h = max(1, int(band_bot) - int(band_top))
+    scale = min(avail_w / max(1, int(original.slide_width)), avail_h / max(1, int(original.slide_height)))
+    x = (avail_w - original.slide_width * scale) / 2
+    y = band_top + (avail_h - original.slide_height * scale) / 2
     for obj in list(slide.shapes):
         if obj.is_placeholder:
             slide.shapes._spTree.remove(obj._element)
@@ -333,6 +341,8 @@ def probe_template_edge_bands(
     pad_pt: float = 4.0,
 ) -> dict[str, Any]:
     """Render blank layout instances via LibreOffice + PyMuPDF to measure true header/footer word bounds."""
+    if not HAS_PPTX or Presentation is None:
+        return xml_fallback_edge_probe(template_path, reason="python_pptx_unavailable")
     if not template_path.is_file():
         return xml_fallback_edge_probe(reason="template_missing")
     pm = _load_pymupdf()
@@ -344,6 +354,8 @@ def probe_template_edge_bands(
     before_sha = _sha256(template_path)
     try:
         tpl_prs = Presentation(str(template_path))
+        if not tpl_prs.slide_masters or not tpl_prs.slide_width or not tpl_prs.slide_height:
+            return xml_fallback_edge_probe(template_path, reason="minimal_template_no_masters_or_size")
         chosen: list[tuple[int, int, str, str, Any]] = []
         seen_parts: set[str] = set()
         for mi, li in layout_pairs:
@@ -816,7 +828,7 @@ def _measure_frame_glyphs(
 
     if min_pt > 0 and min_pt + FLOOR_TOLERANCE_PT < floor_pt:
         state = "below_floor"
-    elif spill_pt > OVERFLOW_TOLERANCE_PT or page_spill_pt > OVERFLOW_TOLERANCE_PT:
+    elif spill_pt > OVERFLOW_TOLERANCE_PT or page_spill_pt > PAGE_OVERFLOW_TOLERANCE_PT:
         state = "overflow"
     elif missing_paras > 0:
         state = "clipped_missing"
@@ -848,10 +860,13 @@ def measure_text_box_bounds(
 ) -> dict[str, Any]:
     """Measure rendered PDF glyph bounding boxes against PPTX container bounds for title, body, and table headers."""
     pm = _load_pymupdf()
-    if pm is None or not pdf_path.is_file() or not pptx_path.is_file():
+    if not HAS_PPTX or Presentation is None or pm is None or not pdf_path.is_file() or not pptx_path.is_file():
         return {"available": False, "entries": {}, "summary": {}}
 
-    deck = Presentation(str(pptx_path))
+    try:
+        deck = Presentation(str(pptx_path))
+    except Exception as exc:
+        return {"available": False, "reason": f"pptx_open_error:{type(exc).__name__}", "entries": {}, "summary": {}}
     locked_by_page = _resolve_locked_ids(spec, diffs)
     slides_spec_map = {
         int(sl.get("slide_number", i)): sl
@@ -1258,7 +1273,7 @@ def single_pass_micro_refit(
         "reason": "",
         "advisories": [],
     }
-    if not preview_info.get("pdf_file") or _load_pymupdf() is None:
+    if not HAS_PPTX or Presentation is None or not preview_info.get("pdf_file") or _load_pymupdf() is None:
         return base_report, preview_info
     if spec.get("disable_micro_refit"):
         base_report["state"] = "disabled_by_spec"

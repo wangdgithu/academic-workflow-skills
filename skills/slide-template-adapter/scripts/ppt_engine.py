@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native academic slides. Specialist module: adapter, v5.0.0."""
+"""Native academic slides. Specialist module: adapter, v6.1.0."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ import native_deck as native
 import evidence
 import adapter as specialist
 
-ENGINE_VERSION = "5.0.0"
+ENGINE_VERSION = "6.1.0"
 DEFAULT_PPTX_NAME = "academic-presentation.pptx"
 
 
@@ -165,7 +165,7 @@ def _extract_pdf_text(path: pathlib.Path) -> tuple[str, str]:
     if pdftotext:
         try:
             p = subprocess.run(
-                [pdftotext, "-layout", str(path), "-"], capture_output=True, text=True, timeout=30
+                [pdftotext, "-layout", str(path), "-"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30
             )
             if p.returncode == 0 and p.stdout.strip():
                 return "\n\n".join(
@@ -413,8 +413,9 @@ def add_page(prs, sl_spec, idx, spec, input_dir, edge_probe=None):
     sl = prs.slides.add_slide(layout)
     band = (0, prs.slide_height)
     if spec.get("template_rel") and hasattr(specialist, "fit_inherited_slots"):
-        band = specialist._text_bands(prs, sl, edge_probe=edge_probe)
         tpl_targets = {p.placeholder_format.idx: p for p in sl.placeholders if specialist.role(p) not in (13, 15, 16)}
+        band_fn = getattr(specialist, "_effective_band_for_slots", None)
+        band = band_fn(prs, sl, tpl_targets, edge_probe=edge_probe) if band_fn else specialist._text_bands(prs, sl, edge_probe=edge_probe)
         specialist.fit_inherited_slots(prs, tpl_targets, band)
     if sl.shapes.title and sl.shapes.title.has_text_frame:
         sl.shapes.title.text_frame.text = str(sl_spec.get("title", "")).strip()
@@ -612,6 +613,7 @@ def _try_render_previews(
                     str(temp),
                     str(pptx_path.resolve()),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=80,
                 env=env,
@@ -647,6 +649,7 @@ def _try_render_previews(
                         str(pdf_path),
                         str(output_dir / prefix),
                     ],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=50,
                 )
@@ -1377,10 +1380,13 @@ def cmd_build(args: argparse.Namespace) -> int:
     if spec.get("template_rel"):
         tpl_path = input_dir / spec["template_rel"]
         if not skip_preview and try_import_pymupdf() is not None and _find_soffice() is not None:
-            layout_pairs = specialist.target_layout_pairs(tpl_path, spec, input_dir)
-            edge_probe = geometry.probe_template_edge_bands(
-                tpl_path, layout_pairs, _try_render_previews, work_dir=work_dir
-            )
+            try:
+                layout_pairs = specialist.target_layout_pairs(tpl_path, spec, input_dir)
+                edge_probe = geometry.probe_template_edge_bands(
+                    tpl_path, layout_pairs, _try_render_previews, work_dir=work_dir
+                )
+            except Exception as exc:
+                edge_probe = geometry.xml_fallback_edge_probe(tpl_path, reason=f"probe_dispatch_error:{type(exc).__name__}")
             if not edge_probe.get("available") and edge_probe.get("reason"):
                 warnings.append(f"edge_band_probe xml fallback: {edge_probe['reason']}")
         else:
@@ -1477,7 +1483,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             warnings.append(adv)
     if isinstance(target_n, int) and target_n > 0 and target_n != actual_slides:
         flag(f"actual_slide_count={actual_slides}, expected={target_n}")
-    if not preview_info.get("pdf_rendered") and not getattr(args, "no_preview", False):
+    if not preview_info.get("pdf_rendered") and not skip_preview:
         flag("PDF preview unavailable. Check LibreOffice and rerun build.")
     # Verify that the saved presentation really opens before accepting a review copy.
     try:
@@ -1772,6 +1778,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "edge_band_probe": edge_probe,
             "edge_text_verification": edge_verification,
             "micro_refit": micro_refit_report,
+            "contrast_adaptations": [c for d in diffs for c in (d.get("contrast_adaptations") or [])],
             "font_substitution_audit": font_sub_audit,
             "pdf_geometry_summary": quality.get("pdf_geometry_summary", {"available": False, "pages_audited": 0}),
             "pages": [

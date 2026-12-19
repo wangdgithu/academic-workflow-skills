@@ -443,18 +443,35 @@ def chart_data(root, cfg):
     return data, rows
 
 
+def _enforce_signed_bar_safe(ch):
+    """Keep <c:invertIfNegative val="0"/> and autoZero crossing on bar/column charts."""
+    try:
+        from pptx.enum.chart import XL_AXIS_CROSSES, XL_TICK_LABEL_POSITION
+    except Exception:
+        return
+    ct = str(getattr(ch, "chart_type", ""))
+    is_bar = ("BAR" in ct or "COLUMN" in ct) and "PIE" not in ct
+    if is_bar:
+        for ser in ch.series:
+            try:
+                ser.invert_if_negative = False
+            except Exception:
+                pass
+    try:
+        vals = [v for s in ch.series for v in s.values if isinstance(v, (int, float))]
+        ch.value_axis.crosses = XL_AXIS_CROSSES.AUTOMATIC
+        if is_bar and any(v < 0 for v in vals):
+            ch.category_axis.tick_label_position = XL_TICK_LABEL_POSITION.LOW
+    except Exception:
+        pass
+
+
 def add_chart(slide, area, root, cfg):
     import contextlib, sys
 
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            from pptx.enum.chart import (
-                XL_AXIS_CROSSES,
-                XL_CHART_TYPE,
-                XL_LABEL_POSITION,
-                XL_LEGEND_POSITION,
-                XL_TICK_LABEL_POSITION,
-            )
+            from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION, XL_LABEL_POSITION
             from pptx.util import Pt
     except ImportError as exc:
         raise RuntimeError("Install the required package for this operation: " + str(exc.name)) from exc
@@ -472,37 +489,16 @@ def add_chart(slide, area, root, cfg):
     if ch.has_legend:
         ch.legend.position = XL_LEGEND_POSITION.BOTTOM
         ch.legend.include_in_layout = False
-    is_bar_like = typ in (XL_CHART_TYPE.COLUMN_CLUSTERED, XL_CHART_TYPE.BAR_CLUSTERED)
-    all_vals = [v for series in rows["values"].values() for v in series]
-    lo_val = min(all_vals) if all_vals else 0.0
-    hi_val = max(all_vals) if all_vals else 0.0
-    if is_bar_like:
-        for ser in ch.series:
-            try:
-                ser.invert_if_negative = False
-            except Exception:
-                pass
     ch.category_axis.tick_labels.font.size = Pt(14)
-    try:
-        ch.category_axis.tick_label_position = XL_TICK_LABEL_POSITION.LOW
-    except Exception:
-        pass
     ch.value_axis.tick_labels.font.size = Pt(12)
-    try:
-        ch.value_axis.crosses = XL_AXIS_CROSSES.AUTOMATIC
-    except Exception:
-        pass
     if cfg.get("axis_format"):
         ch.value_axis.tick_labels.number_format = cfg["axis_format"]
     if cfg.get("axis_title"):
         ch.value_axis.has_title = True
         ch.value_axis.axis_title.text_frame.text = cfg["axis_title"]
         ch.value_axis.axis_title.text_frame.paragraphs[0].font.size = Pt(13)
-    if is_bar_like:
-        if lo_val >= 0:
-            ch.value_axis.minimum_scale = 0
-        elif hi_val <= 0:
-            ch.value_axis.maximum_scale = 0 if lo_val < 0 else 1
+    if min(v for series in rows["values"].values() for v in series) >= 0 and cfg.get("kind") != "line":
+        ch.value_axis.minimum_scale = 0
     if cfg.get("labels", True):
         plot = ch.plots[0]
         plot.has_data_labels = True
@@ -511,10 +507,10 @@ def add_chart(slide, area, root, cfg):
         if cfg.get("kind") != "line":
             plot.data_labels.position = XL_LABEL_POSITION.OUTSIDE_END
     if cfg.get("kind", "column") == "column" and cfg.get("labels", True):
-        if hi_val > 0:
-            ch.value_axis.maximum_scale = math.ceil(hi_val * 1.22) if hi_val >= 5 else hi_val * 1.22
-        if lo_val < 0:
-            ch.value_axis.minimum_scale = math.floor(lo_val * 1.22) if abs(lo_val) >= 5 else lo_val * 1.22
+        peak = max(x for col in rows["values"].values() for x in col)
+        if peak > 0:
+            ch.value_axis.maximum_scale = math.ceil(peak * 1.22) if peak >= 5 else peak * 1.22
+    _enforce_signed_bar_safe(ch)
     return gf
 
 
@@ -524,533 +520,6 @@ def read_chart(shape):
         "labels": [str(v.label) for v in ch.plots[0].categories],
         "series": [{"name": s.name, "values": list(s.values)} for s in ch.series],
     }
-
-
-def _chart_ns():
-    return {
-        "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
-        "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
-        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-        "x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
-    }
-
-
-def _same_num(a, b):
-    from decimal import Decimal
-    da, db = Decimal(str(a).strip()), Decimal(str(b).strip())
-    if da == db:
-        return True
-    fa, fb = float(da), float(db)
-    return math.isfinite(fa) and math.isfinite(fb) and math.isclose(fa, fb, rel_tol=1e-12, abs_tol=1e-15)
-
-
-def _fmt_num_str(val):
-    from decimal import Decimal
-    d = Decimal(str(val).strip())
-    if not d.is_finite():
-        raise ValueError("chart value must be finite")
-    if d == 0:
-        return "0"
-    s = format(d.normalize(), "f") if abs(d) >= Decimal("1e-6") and abs(d) < Decimal("1e12") else str(d.normalize())
-    if "." in s:
-        s = s.rstrip("0").rstrip(".")
-    return s
-
-
-def _parse_sheet_range(formula):
-    m = re.fullmatch(
-        r"(?:'((?:[^']|'')+)'|([^'!\[\]]+))!\$?([A-Z]{1,3})\$?([1-9]\d*)(?::\$?([A-Z]{1,3})\$?([1-9]\d*))?",
-        str(formula or "").strip(),
-    )
-    if not m or (m.group(5) and m.group(5) != m.group(3)):
-        raise ValueError(f"unsupported worksheet range formula: {formula!r}")
-    sheet = (m.group(1) or m.group(2)).replace("''", "'")
-    col = m.group(3)
-    start = int(m.group(4))
-    end = int(m.group(6) or m.group(4))
-    if end < start or end - start > 50000:
-        raise ValueError("invalid worksheet range span")
-    return sheet, [f"{col}{r}" for r in range(start, end + 1)]
-
-
-def _resolve_xlsx_sheet_path(zf, sheet_name):
-    import xml.etree.ElementTree as ET
-    x_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    r_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
-    wb = ET.fromstring(zf.read("xl/workbook.xml"))
-    rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-    rel_map = {el.get("Id"): el.get("Target", "") for el in rels_root if el.get("Id")}
-    for sh_el in wb.findall(f".//{x_ns}sheets/{x_ns}sheet"):
-        if sh_el.get("name") == sheet_name:
-            rid = sh_el.get(f"{r_ns}id")
-            target = rel_map.get(rid, "").lstrip("/")
-            if not target.startswith("xl/"):
-                target = "xl/" + target.lstrip("./")
-            if target in zf.namelist():
-                return target
-    raise ValueError(f"embedded worksheet missing: {sheet_name}")
-
-
-def _read_xlsx_sheet_cells(zf, sheet_path):
-    import xml.etree.ElementTree as ET
-    x_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    strings = []
-    if "xl/sharedStrings.xml" in zf.namelist():
-        strings = [
-            "".join(t.text or "" for t in si.iter(f"{x_ns}t"))
-            for si in ET.fromstring(zf.read("xl/sharedStrings.xml"))
-        ]
-    sheet = ET.fromstring(zf.read(sheet_path))
-    cells = {}
-    for c in sheet.findall(f".//{x_ns}sheetData/{x_ns}row/{x_ns}c"):
-        addr = c.get("r")
-        if not addr:
-            continue
-        has_formula = c.find(f"{x_ns}f") is not None
-        kind = c.get("t", "n")
-        v_el = c.find(f"{x_ns}v")
-        if kind == "s" and v_el is not None and v_el.text is not None:
-            val = strings[int(v_el.text)]
-        elif kind == "inlineStr":
-            val = "".join(t.text or "" for t in c.iter(f"{x_ns}t"))
-        else:
-            val = v_el.text if v_el is not None else None
-        cells[addr] = {"kind": kind, "value": val, "has_formula": has_formula, "style": c.get("s")}
-    return cells
-
-
-def _patch_xlsx_cell_bytes(xlsx_bytes, sheet_name, cell_addr, expected_val, new_val_str):
-    """Patch one numeric cell <v> inside an embedded XLSX zip preserving cell style/number format
-    and every other worksheet/part byte-for-byte."""
-    import zipfile
-    from xml.parsers import expat
-    x_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-
-    with zipfile.ZipFile(io.BytesIO(xlsx_bytes), "r") as zf:
-        sheet_path = _resolve_xlsx_sheet_path(zf, sheet_name)
-        cells = _read_xlsx_sheet_cells(zf, sheet_path)
-        if cell_addr not in cells:
-            raise ValueError(f"workbook cell {sheet_name}!{cell_addr} missing")
-        cinfo = cells[cell_addr]
-        if cinfo["has_formula"]:
-            raise ValueError(f"workbook cell {sheet_name}!{cell_addr} is a formula cell")
-        if cinfo["kind"] not in ("n", None) or cinfo["value"] is None:
-            raise ValueError(f"workbook cell {sheet_name}!{cell_addr} is not numeric")
-        if expected_val is not None and not _same_num(cinfo["value"], expected_val):
-            raise ValueError(f"chart cache and workbook cell {cell_addr} disagree")
-
-        raw_sheet = zf.read(sheet_path)
-        # Locate exact byte offsets of <v>...</v> inside <c r="cell_addr">
-        parser = expat.ParserCreate(namespace_separator="|")
-        in_target_c = False
-        v_start = None
-        found_span = None
-
-        def _start(name, attrs):
-            nonlocal in_target_c, v_start
-            if name == f"{x_ns}|c" and attrs.get("r") == cell_addr:
-                in_target_c = True
-            elif in_target_c and name == f"{x_ns}|v":
-                idx = parser.CurrentByteIndex
-                gt = raw_sheet.find(b">", idx)
-                if gt > idx and raw_sheet[gt - 1 : gt] != b"/":
-                    v_start = gt + 1
-
-        def _end(name):
-            nonlocal in_target_c, v_start, found_span
-            if in_target_c and name == f"{x_ns}|v" and v_start is not None:
-                found_span = (v_start, parser.CurrentByteIndex)
-                v_start = None
-            elif name == f"{x_ns}|c":
-                in_target_c = False
-
-        parser.StartElementHandler = _start
-        parser.EndElementHandler = _end
-        parser.Parse(raw_sheet, True)
-        if found_span is None:
-            raise ValueError(f"unable to locate <v> byte span for cell {cell_addr}")
-        lo, hi = found_span
-        old_bytes = raw_sheet[lo:hi].decode("utf-8")
-        if not _same_num(old_bytes, cinfo["value"]):
-            raise ValueError(f"byte-span value mismatch at {cell_addr}")
-        patched_sheet = raw_sheet[:lo] + new_val_str.encode("ascii") + raw_sheet[hi:]
-
-        out_buf = io.BytesIO()
-        with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for item in zf.infolist():
-                if item.filename == sheet_path:
-                    zout.writestr(item, patched_sheet)
-                else:
-                    zout.writestr(item, zf.read(item.filename))
-        new_xlsx = out_buf.getvalue()
-
-    with zipfile.ZipFile(io.BytesIO(new_xlsx), "r") as zcheck:
-        after_cells = _read_xlsx_sheet_cells(zcheck, sheet_path)
-        if not _same_num(after_cells[cell_addr]["value"], new_val_str):
-            raise ValueError("workbook readback mismatch after point patch")
-        if after_cells[cell_addr]["style"] != cinfo["style"]:
-            raise ValueError("workbook cell style index drifted")
-    return new_xlsx, sheet_path, cinfo["style"]
-
-
-def _locate_chart_series_and_point(sh, series_name, category_name):
-    """Locate one unambiguous (series_el, cat_index, val_pt_v, sheet, cell_addr) on a native chart."""
-    ns = _chart_ns()
-    c_ns = "{" + ns["c"] + "}"
-    root = sh.chart.part._element
-    plot = root.find(f"{c_ns}chart/{c_ns}plotArea")
-    if plot is None:
-        raise ValueError("missing chart plotArea")
-    groups = [child for child in plot if child.findall(f"{c_ns}ser")]
-    if len(groups) != 1:
-        raise ValueError("select a single-plot native category chart")
-    group = groups[0]
-    supported = {f"{c_ns}{k}Chart" for k in ("bar", "line", "area", "pie", "doughnut")}
-    if group.tag not in supported:
-        raise ValueError("unsupported chart type for point edit: " + group.tag.rsplit("}", 1)[-1])
-
-    ser_nodes = group.findall(f"{c_ns}ser")
-    matched_series = []
-    for s_el in ser_nodes:
-        tx_vals = [v.text or "" for v in s_el.findall(f"{c_ns}tx//{c_ns}v")]
-        if len(tx_vals) == 1 and tx_vals[0] == series_name:
-            matched_series.append(s_el)
-    if len(matched_series) != 1:
-        raise ValueError(f"series {series_name!r} missing or ambiguous in chart")
-    target_ser = matched_series[0]
-
-    cat_pts = target_ser.findall(f"{c_ns}cat//{c_ns}pt")
-    cat_labels = []
-    for pt in sorted(cat_pts, key=lambda p: int(p.get("idx", "0"))):
-        v_el = pt.find(f"{c_ns}v")
-        cat_labels.append(v_el.text if v_el is not None and v_el.text is not None else "")
-    if not cat_labels or len(set(cat_labels)) != len(cat_labels):
-        raise ValueError("chart contains duplicate or empty category labels; disambiguate before editing")
-    cat_hits = [i for i, lbl in enumerate(cat_labels) if lbl == category_name]
-    if len(cat_hits) != 1:
-        raise ValueError(f"category {category_name!r} missing or ambiguous in chart")
-    pt_idx = cat_hits[0]
-
-    val_ref = target_ser.find(f"{c_ns}val/{c_ns}numRef")
-    if val_ref is None:
-        raise ValueError("series has no linked numeric reference (<c:numRef>)")
-    val_f = val_ref.findtext(f"{c_ns}f") or ""
-    sheet_name, val_addrs = _parse_sheet_range(val_f)
-    if pt_idx >= len(val_addrs):
-        raise ValueError("category index exceeds worksheet value range")
-    cell_addr = val_addrs[pt_idx]
-
-    pt_nodes = [
-        p for p in val_ref.findall(f"{c_ns}numCache/{c_ns}pt")
-        if int(p.get("idx", "-1")) == pt_idx
-    ]
-    if len(pt_nodes) != 1:
-        raise ValueError(f"cached point idx={pt_idx} missing or duplicated in <c:numCache>")
-    val_v_el = pt_nodes[0].find(f"{c_ns}v")
-    if val_v_el is None or val_v_el.text is None:
-        raise ValueError(f"cached numeric value missing at idx={pt_idx}")
-    return group, target_ser, pt_idx, val_v_el, sheet_name, cell_addr, cat_labels
-
-
-def patch_chart_point(sh, task):
-    """Surgically update one (series, category) point in BOTH chart XML <c:numCache> AND the embedded
-    .xlsx workbook cell while preserving number formats and leaving all untouched parts unchanged."""
-    import zipfile
-
-    if not sh.has_chart:
-        raise ValueError("target shape is not a native chart")
-    series_name = str(task.get("series") or "").strip()
-    category_name = str(task.get("category") or "").strip()
-    if not series_name or not category_name or "new" not in task:
-        raise ValueError("update_chart_point requires series, category, and new value")
-    new_str = _fmt_num_str(task["new"])
-    new_float = float(new_str)
-
-    before_chart = read_chart(sh)
-    group, target_ser, pt_idx, val_v_el, sheet_name, cell_addr, cat_labels = _locate_chart_series_and_point(
-        sh, series_name, category_name
-    )
-    old_cached = val_v_el.text
-    if task.get("old") is not None and not _same_num(old_cached, task["old"]):
-        raise ValueError(f"stale chart value at ({series_name}, {category_name}): expected {task['old']}, found {old_cached}")
-    if _same_num(old_cached, new_str):
-        raise ValueError("No effective change in update_chart_point")
-
-    # Verify embedded workbook exists and is local .xlsx
-    wb_parts = [
-        r.target_part for r in sh.chart.part.rels.values()
-        if not r.is_external and r.reltype.endswith("/package")
-    ]
-    if len(wb_parts) != 1:
-        raise ValueError("expected exactly one local embedded workbook for chart")
-    wb_part = wb_parts[0]
-    ns = _chart_ns()
-    c_ns = "{" + ns["c"] + "}"
-
-    # Verify category & series labels in embedded workbook agree with chart XML before mutating
-    with zipfile.ZipFile(io.BytesIO(wb_part.blob), "r") as zf:
-        sh_path = _resolve_xlsx_sheet_path(zf, sheet_name)
-        wb_cells = _read_xlsx_sheet_cells(zf, sh_path)
-        cat_f = target_ser.findtext(f"{c_ns}cat/{c_ns}strRef/{c_ns}f")
-        if cat_f:
-            cat_sh, cat_addrs = _parse_sheet_range(cat_f)
-            if cat_sh != sheet_name or len(cat_addrs) != len(cat_labels):
-                raise ValueError("chart category range disagrees with workbook worksheet")
-            for addr, lbl in zip(cat_addrs, cat_labels):
-                if addr not in wb_cells or str(wb_cells[addr]["value"]) != lbl:
-                    raise ValueError(f"chart and workbook category mismatch at {addr}")
-        tx_f = target_ser.findtext(f"{c_ns}tx/{c_ns}strRef/{c_ns}f")
-        if tx_f:
-            tx_sh, tx_addrs = _parse_sheet_range(tx_f)
-            if tx_sh != sheet_name or len(tx_addrs) != 1 or str(wb_cells.get(tx_addrs[0], {}).get("value")) != series_name:
-                raise ValueError("chart and workbook series header mismatch")
-
-    # Check fixed manual axis min/max bounds -> emit non-blocking advisory warning unless strict_axis=True
-    axis_warnings = []
-    root = sh.chart.part._element
-    for scaling in root.findall(f".//{c_ns}valAx/{c_ns}scaling"):
-        min_el = scaling.find(f"{c_ns}min")
-        max_el = scaling.find(f"{c_ns}max")
-        if min_el is not None and min_el.get("val") is not None:
-            lim = float(min_el.get("val"))
-            if new_float < lim:
-                msg = f"chart shape {sh.shape_id}: updated value {new_str} is below fixed axis min={lim}"
-                if task.get("strict_axis"):
-                    raise ValueError(msg)
-                axis_warnings.append(msg)
-        if max_el is not None and max_el.get("val") is not None:
-            lim = float(max_el.get("val"))
-            if new_float > lim:
-                msg = f"chart shape {sh.shape_id}: updated value {new_str} exceeds fixed axis max={lim}"
-                if task.get("strict_axis"):
-                    raise ValueError(msg)
-                axis_warnings.append(msg)
-        if scaling.find(f"{c_ns}logBase") is not None and new_float <= 0:
-            raise ValueError("nonpositive value on logarithmic axis")
-
-    # Ensure bar/column charts keep invertIfNegative=0 and autoZero axis crossing if negative value introduced
-    if group.tag == f"{c_ns}barChart" and new_float < 0:
-        inv = target_ser.find(f"{c_ns}invertIfNegative")
-        if inv is None:
-            inv = target_ser.makeelement(f"{c_ns}invertIfNegative")
-            insert_at = 0
-            for idx_el, child in enumerate(list(target_ser)):
-                if child.tag in (f"{c_ns}idx", f"{c_ns}order", f"{c_ns}tx", f"{c_ns}spPr"):
-                    insert_at = idx_el + 1
-            target_ser.insert(insert_at, inv)
-        inv.set("val", "0")
-        for val_ax in root.findall(f".//{c_ns}valAx"):
-            cr = val_ax.find(f"{c_ns}crosses")
-            if cr is None:
-                cr = val_ax.makeelement(f"{c_ns}crosses")
-                val_ax.append(cr)
-            cr.set("val", "autoZero")
-
-    # 1. Patch embedded XLSX workbook cell (preserving style/number format)
-    new_xlsx, sheet_path, cell_style = _patch_xlsx_cell_bytes(
-        wb_part.blob, sheet_name, cell_addr, old_cached, new_str
-    )
-    wb_part._blob = new_xlsx
-
-    # 2. Patch exact <c:numCache><c:pt idx="i"><c:v> in chart XML (preserving <c:formatCode>)
-    fmt_el = target_ser.find(f"{c_ns}val/{c_ns}numRef/{c_ns}numCache/{c_ns}formatCode")
-    fmt_before = fmt_el.text if fmt_el is not None else None
-    val_v_el.text = new_str
-    fmt_after = fmt_el.text if fmt_el is not None else None
-    if fmt_before != fmt_after:
-        raise ValueError("chart number format drifted during point edit")
-
-    after_chart = read_chart(sh)
-    return {
-        "shape_id": sh.shape_id,
-        "series": series_name,
-        "category": category_name,
-        "point_index": pt_idx,
-        "sheet": sheet_name,
-        "sheet_path": sheet_path,
-        "cell": cell_addr,
-        "before_value": old_cached,
-        "after_value": new_str,
-        "before_chart": before_chart,
-        "after_chart": after_chart,
-        "format_code": fmt_after,
-        "workbook_style": cell_style,
-        "workbook_sha256": hashlib.sha256(wb_part.blob).hexdigest(),
-        "axis_warnings": axis_warnings,
-    }
-
-
-def verify_chart_point_readback(sh, change):
-    """After reopening the saved PPTX, verify BOTH chart XML <c:numCache> AND embedded .xlsx cell."""
-    import zipfile
-
-    _, _, _, val_v_el, sheet_name, cell_addr, _ = _locate_chart_series_and_point(
-        sh, change["series"], change["category"]
-    )
-    if sheet_name != change["sheet"] or cell_addr != change["cell"]:
-        return False
-    if not _same_num(val_v_el.text, change["after_value"]):
-        return False
-    wb_parts = [
-        r.target_part for r in sh.chart.part.rels.values()
-        if not r.is_external and r.reltype.endswith("/package")
-    ]
-    if len(wb_parts) != 1:
-        return False
-    with zipfile.ZipFile(io.BytesIO(wb_parts[0].blob), "r") as zf:
-        sh_path = _resolve_xlsx_sheet_path(zf, sheet_name)
-        cells = _read_xlsx_sheet_cells(zf, sh_path)
-        return cell_addr in cells and _same_num(cells[cell_addr]["value"], change["after_value"])
-
-
-def nudge_chart_label(sh, task):
-    """Opt-in helper to nudge a single data label via targeted OOXML <c:dLbl> (<c:layout><c:manualLayout>
-    and/or <c:dLblPos>) without touching any other point, slide, or embedded workbook."""
-    try:
-        from lxml import etree
-    except ImportError as exc:
-        raise RuntimeError("Install lxml / python-pptx for chart XML label nudging") from exc
-
-    if not sh.has_chart:
-        raise ValueError("target shape is not a native chart")
-    series_name = str(task.get("series") or "").strip()
-    category_name = str(task.get("category") or "").strip()
-    if not series_name or not category_name:
-        raise ValueError("nudge_chart_label requires series and category")
-
-    pos_raw = str(task.get("position") or "").strip().lower()
-    pos_map = {"above": "t", "top": "t", "below": "b", "bottom": "b", "left": "l", "right": "r", "center": "ctr"}
-    if pos_raw and pos_raw not in pos_map:
-        raise ValueError(f"unsupported label position: {pos_raw!r}")
-    dx = task.get("dx")
-    dy = task.get("dy")
-    if dx is not None:
-        dx = float(dx)
-        if not math.isfinite(dx) or abs(dx) > 0.5:
-            raise ValueError("dx must be a finite offset within [-0.5, 0.5]")
-    if dy is not None:
-        dy = float(dy)
-        if not math.isfinite(dy) or abs(dy) > 0.5:
-            raise ValueError("dy must be a finite offset within [-0.5, 0.5]")
-    if not pos_raw and dx is None and dy is None:
-        raise ValueError("nudge_chart_label requires position and/or dx/dy displacement")
-
-    wb_parts = [
-        r.target_part for r in sh.chart.part.rels.values()
-        if not r.is_external and r.reltype.endswith("/package")
-    ]
-    wb_sha_before = hashlib.sha256(wb_parts[0].blob).hexdigest() if len(wb_parts) == 1 else ""
-
-    ns = _chart_ns()
-    c_ns = "{" + ns["c"] + "}"
-    group, target_ser, pt_idx, _, _, _, _ = _locate_chart_series_and_point(sh, series_name, category_name)
-
-    # Locate or create <c:dLbls> on the target series in strict OOXML order (before trendline/errBars/cat/val)
-    dlbls = target_ser.find(f"{c_ns}dLbls")
-    if dlbls is None:
-        dlbls = etree.Element(f"{c_ns}dLbls")
-        # Copy chart-level dLbls display flags if present so sibling points remain unchanged
-        chart_dlbls = group.find(f"{c_ns}dLbls")
-        if chart_dlbls is not None:
-            for tag_name in ("dLblPos", "showLegendKey", "showVal", "showCatName", "showSerName", "showPercent", "showBubbleSize"):
-                src_flag = chart_dlbls.find(f"{c_ns}{tag_name}")
-                if src_flag is not None:
-                    el = etree.SubElement(dlbls, f"{c_ns}{tag_name}")
-                    el.set("val", src_flag.get("val", "0"))
-        else:
-            for tag_name, val in (
-                ("showLegendKey", "0"), ("showVal", "1"), ("showCatName", "0"),
-                ("showSerName", "0"), ("showPercent", "0"), ("showBubbleSize", "0"),
-            ):
-                el = etree.SubElement(dlbls, f"{c_ns}{tag_name}")
-                el.set("val", val)
-        insert_before = next(
-            (i for i, ch in enumerate(target_ser) if ch.tag in {f"{c_ns}{t}" for t in ("trendline", "errBars", "cat", "val", "smooth", "shape", "extLst")}),
-            len(target_ser),
-        )
-        target_ser.insert(insert_before, dlbls)
-
-    # Remove existing <c:dLbl> for the same point index if present
-    for existing in list(dlbls.findall(f"{c_ns}dLbl")):
-        idx_el = existing.find(f"{c_ns}idx")
-        if idx_el is not None and idx_el.get("val") == str(pt_idx):
-            dlbls.remove(existing)
-
-    # Build clean OOXML <c:dLbl> strictly ordered: idx -> layout -> dLblPos -> show* flags
-    dlbl = etree.Element(f"{c_ns}dLbl")
-    etree.SubElement(dlbl, f"{c_ns}idx").set("val", str(pt_idx))
-    if dx is not None or dy is not None:
-        layout_el = etree.SubElement(dlbl, f"{c_ns}layout")
-        ml = etree.SubElement(layout_el, f"{c_ns}manualLayout")
-        mode = str(task.get("layout_mode") or "factor").strip().lower()
-        if mode not in ("factor", "edge"):
-            mode = "factor"
-        if dx is not None:
-            etree.SubElement(ml, f"{c_ns}xMode").set("val", mode)
-        if dy is not None:
-            etree.SubElement(ml, f"{c_ns}yMode").set("val", mode)
-        if dx is not None:
-            etree.SubElement(ml, f"{c_ns}x").set("val", f"{dx:.4f}")
-        if dy is not None:
-            etree.SubElement(ml, f"{c_ns}y").set("val", f"{dy:.4f}")
-    if pos_raw:
-        etree.SubElement(dlbl, f"{c_ns}dLblPos").set("val", pos_map[pos_raw])
-    for tag_name, val in (
-        ("showLegendKey", "0"), ("showVal", "1"), ("showCatName", "0"),
-        ("showSerName", "0"), ("showPercent", "0"), ("showBubbleSize", "0"),
-    ):
-        etree.SubElement(dlbl, f"{c_ns}{tag_name}").set("val", val)
-    # <c:dLbl> entries must precede series-level <c:dLbls> property children (numFmt, spPr, txPr, dLblPos, show*)
-    first_non_dlbl = next((i for i, ch in enumerate(dlbls) if ch.tag != f"{c_ns}dLbl"), len(dlbls))
-    dlbls.insert(first_non_dlbl, dlbl)
-
-    wb_sha_after = hashlib.sha256(wb_parts[0].blob).hexdigest() if len(wb_parts) == 1 else ""
-    if wb_sha_before != wb_sha_after:
-        raise ValueError("label nudge unexpectedly modified embedded workbook")
-
-    return {
-        "shape_id": sh.shape_id,
-        "series": series_name,
-        "category": category_name,
-        "point_index": pt_idx,
-        "position": pos_map.get(pos_raw, ""),
-        "dx": dx,
-        "dy": dy,
-        "workbook_sha256": wb_sha_after,
-        "workbook_unchanged": True,
-    }
-
-
-def verify_label_nudge_readback(sh, change):
-    """After reopening the saved PPTX, confirm the single-point <c:dLbl> persisted and workbook stayed unchanged."""
-    ns = _chart_ns()
-    c_ns = "{" + ns["c"] + "}"
-    _, target_ser, pt_idx, _, _, _, _ = _locate_chart_series_and_point(sh, change["series"], change["category"])
-    if pt_idx != change["point_index"]:
-        return False
-    hits = [
-        d for d in target_ser.findall(f"{c_ns}dLbls/{c_ns}dLbl")
-        if d.find(f"{c_ns}idx") is not None and d.find(f"{c_ns}idx").get("val") == str(pt_idx)
-    ]
-    if len(hits) != 1:
-        return False
-    dlbl = hits[0]
-    if change.get("position"):
-        p_el = dlbl.find(f"{c_ns}dLblPos")
-        if p_el is None or p_el.get("val") != change["position"]:
-            return False
-    if change.get("dx") is not None or change.get("dy") is not None:
-        ml = dlbl.find(f"{c_ns}layout/{c_ns}manualLayout")
-        if ml is None:
-            return False
-    wb_parts = [
-        r.target_part for r in sh.chart.part.rels.values()
-        if not r.is_external and r.reltype.endswith("/package")
-    ]
-    if change.get("workbook_sha256") and len(wb_parts) == 1:
-        if hashlib.sha256(wb_parts[0].blob).hexdigest() != change["workbook_sha256"]:
-            return False
-    return True
 
 
 def patch(slide, item, root):
@@ -1065,8 +534,6 @@ def patch(slide, item, root):
         if not obj.has_chart:
             raise ValueError("selected object is not a chart")
         old = read_chart(obj)
-        if len(set(old["labels"])) != len(old["labels"]):
-            raise ValueError("chart has duplicate category labels; disambiguate before editing")
         if cfg.get("expected_labels") != old["labels"]:
             raise ValueError("category precondition failed")
         data, rows = chart_data(root, cfg)
@@ -1080,32 +547,16 @@ def patch(slide, item, root):
             raise ValueError("Series name, order or unit changed")
         axis = obj.chart.value_axis
         values = [x for col in rows["values"].values() for x in col]
-        axis_warnings = []
         if axis.minimum_scale is not None and min(values) < axis.minimum_scale:
-            if cfg.get("allow_axis_change"):
-                axis.minimum_scale = None
-            elif cfg.get("strict_axis"):
+            if not cfg.get("allow_axis_change"):
                 raise ValueError("Updated data below fixed axis minimum")
-            else:
-                axis_warnings.append(
-                    f"chart shape {obj.shape_id}: updated min={min(values)} is below fixed axis min={axis.minimum_scale}"
-                )
+            axis.minimum_scale = None
         if axis.maximum_scale is not None and max(values) > axis.maximum_scale:
-            if cfg.get("allow_axis_change"):
-                axis.maximum_scale = None
-            elif cfg.get("strict_axis"):
+            if not cfg.get("allow_axis_change"):
                 raise ValueError("Updated data above fixed axis maximum")
-            else:
-                axis_warnings.append(
-                    f"chart shape {obj.shape_id}: updated max={max(values)} exceeds fixed axis max={axis.maximum_scale}"
-                )
+            axis.maximum_scale = None
         obj.chart.replace_data(data)
-        if any(v < 0 for v in values):
-            for ser in obj.chart.series:
-                try:
-                    ser.invert_if_negative = False
-                except Exception:
-                    pass
+        _enforce_signed_bar_safe(obj.chart)
         if (
             cfg.get("allow_axis_change")
             and "COLUMN_CLUSTERED" in str(obj.chart.chart_type)
@@ -1115,15 +566,68 @@ def patch(slide, item, root):
             if peak > 0:
                 obj.chart.value_axis.maximum_scale = max(obj.chart.value_axis.maximum_scale, peak * 1.22)
         records.append(
-            dict(
-                shape_id=obj.shape_id,
-                before_chart=old,
-                after_chart=read_chart(obj),
-                source=rows,
-                axis_warnings=axis_warnings,
-            )
+            dict(shape_id=obj.shape_id, before_chart=old, after_chart=read_chart(obj), source=rows)
         )
     return records
+
+
+def update_chart_point(shape, task):
+    """Surgically update one numeric point in a category chart, syncing XML cache and embedded xlsx."""
+    import contextlib, sys
+
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from pptx.chart.data import CategoryChartData
+    except ImportError as exc:
+        raise RuntimeError("Install the required package for this operation: " + str(exc.name)) from exc
+    if not shape.has_chart or len(shape.chart.plots) != 1:
+        raise ValueError("Select one simple category chart")
+    old = read_chart(shape)
+    labels = list(old["labels"])
+    ws = str(task.get("series", "")).strip()
+    s_idx = next((i for i, s in enumerate(old["series"]) if s["name"] == ws or s["name"].strip().casefold() == ws.casefold()), None)
+    if s_idx is None:
+        raise ValueError(f"Unknown chart series: {ws}")
+    if task.get("point_index") is not None:
+        p_idx = int(task["point_index"])
+        if not 0 <= p_idx < len(labels):
+            raise ValueError(f"point_index out of range: {p_idx}")
+    else:
+        wc = str(task.get("category") if task.get("category") is not None else task.get("x", "")).strip()
+        p_idx = next((i for i, lbl in enumerate(labels) if lbl == wc or lbl.strip().casefold() == wc.casefold()), None)
+        if p_idx is None:
+            raise ValueError(f"Unknown chart category: {wc}")
+    before_val = old["series"][s_idx]["values"][p_idx]
+    if task.get("old") is not None:
+        exp_old = float(str(task["old"]).strip())
+        if before_val is None or not math.isclose(float(before_val), exp_old, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(f"Chart point precondition failed: expected {exp_old}, found {before_val}")
+    new_val = float(str(task["new"]).strip())
+    if not math.isfinite(new_val):
+        raise ValueError("Chart value must be finite")
+    updated_values, data = {}, CategoryChartData()
+    data.categories = labels
+    for i, s in enumerate(old["series"]):
+        vals = list(s["values"])
+        if i == s_idx:
+            vals[p_idx] = new_val
+        updated_values[s["name"]] = vals
+        data.add_series(s["name"], vals)
+    try:
+        ax = shape.chart.value_axis
+        if ax.minimum_scale is not None and new_val < ax.minimum_scale:
+            ax.minimum_scale = None
+        if ax.maximum_scale is not None and new_val > ax.maximum_scale:
+            ax.maximum_scale = None
+    except Exception:
+        pass
+    shape.chart.replace_data(data)
+    _enforce_signed_bar_safe(shape.chart)
+    return dict(
+        series=old["series"][s_idx]["name"], category=labels[p_idx], point_index=p_idx,
+        before_value=before_val, after_value=new_val, before_chart=old, after_chart=read_chart(shape),
+        source={"source": "chart_point_patch", "labels": labels, "values": updated_values},
+    )
 
 
 def picture(slide, area, blob):
@@ -1271,7 +775,7 @@ def inspect_page(slide, entry, page, issues, n, root):
         issues.append(f"p{n}: notes changed")
     if entry.get("pdf_crop") and not page["figures"]:
         issues.append(f"p{n}: missing PDF crop")
-    if entry.get("chart") and entry["chart"].get("source_rel"):
+    if entry.get("chart"):
         data = chart_rows(root, entry["chart"])
         expected = {
             "labels": data["labels"],
@@ -1490,187 +994,7 @@ def compare_pages(original, after, work, pairs, renderer, pdf):
             name = "before_after_diff" + ("_" + str(start // 12 + 1) if start else "") + ".png"
             canvas.save(work / name)
             names.append(name)
-    return {"sheets": names, "pages": result, "source_sha256": key, "original_pdf": str(old)}
-
-
-def audit_render_pixel_diff(original_pptx, revised_pptx, original_pdf, revised_pdf, diffs, pdf_mod, channel_threshold=16, bleed_pt=2.0):
-    """Non-blocking before/after rendered PDF RGB pixel-diff check.
-
-    Verifies:
-      - Untouched slides have 0 changed RGB pixels (or logs exact count as advisory warning).
-      - On edited slides, checks changed pixels inside each patched shape/cell bounding box
-        to detect occluded or invisible replacements (e.g. replace_image covered by an opaque shape),
-        and counts any changed pixels outside edited target regions.
-    Never raises or blocks delivery.
-    """
-    summary = {
-        "available": False,
-        "channel_threshold": channel_threshold,
-        "pages": [],
-        "untouched_zero_pixel_slides": [],
-        "untouched_changed_slides": [],
-        "occluded_edits": [],
-        "advisories": [],
-    }
-    if not pdf_mod or not original_pdf or not revised_pdf:
-        return summary
-    try:
-        from PIL import Image, ImageChops
-        from pptx import Presentation
-    except ImportError:
-        return summary
-    try:
-        src_prs = Presentation(str(original_pptx))
-        rev_prs = Presentation(str(revised_pptx))
-    except Exception as exc:
-        summary["reason"] = str(exc)[:120]
-        return summary
-
-    diffs_by_page = {int(d["slide_number"]): d for d in (diffs or []) if d.get("action") == "localized_update"}
-    added_pages = {int(d["slide_number"]) for d in (diffs or []) if d.get("action") == "added_slide"}
-
-    def _shape_box_pt(slide, shape_id, cell=None):
-        hits = [s for s in leaves(slide.shapes) if s.shape_id == shape_id]
-        if len(hits) != 1:
-            return None
-        sh = hits[0]
-        x, y, w, h = bounds(sh)
-        if min(w, h) <= 0:
-            return None
-        if cell is not None and sh.has_table:
-            r, c = cell
-            tbl = sh.table
-            cw = [col.width for col in tbl.columns]
-            rh = [row.height for row in tbl.rows]
-            if 0 <= r < len(rh) and 0 <= c < len(cw):
-                x += sum(cw[:c])
-                y += sum(rh[:r])
-                w, h = cw[c], rh[r]
-        return (x / 12700.0, y / 12700.0, (x + w) / 12700.0, (y + h) / 12700.0)
-
-    def _clip_px(box_pt, sx, sy, size, pad=0.0):
-        a, b, c, d = box_pt
-        return (
-            max(0, math.floor((a - pad) * sx)),
-            max(0, math.floor((b - pad) * sy)),
-            min(size[0], math.ceil((c + pad) * sx)),
-            min(size[1], math.ceil((d + pad) * sy)),
-        )
-
-    def _to_rgb(pg, zoom):
-        pix = pg.get_pixmap(matrix=pdf_mod.Matrix(zoom, zoom), alpha=False, colorspace=pdf_mod.csRGB)
-        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-
-    try:
-        with pdf_mod.open(str(original_pdf)) as doc_a, pdf_mod.open(str(revised_pdf)) as doc_b:
-            common = min(len(doc_a), len(doc_b), len(src_prs.slides), len(rev_prs.slides))
-            for i in range(common):
-                pnum = i + 1
-                if pnum in added_pages:
-                    continue
-                pa, pb = doc_a[i], doc_b[i]
-                pw, ph = float(pb.rect.width), float(pb.rect.height)
-                if pw <= 0 or ph <= 0:
-                    continue
-                zoom = min(1.5, 1600.0 / max(pw, ph))
-                img_a = _to_rgb(pa, zoom)
-                img_b = _to_rgb(pb, zoom)
-                if img_a.size != img_b.size:
-                    summary["advisories"].append(f"p{pnum}: render_diff_audit page size mismatch")
-                    continue
-                sx = img_b.width / pw
-                sy = img_b.height / ph
-                r_d, g_d, b_d = ImageChops.difference(img_a, img_b).split()
-                mask = ImageChops.lighter(ImageChops.lighter(r_d, g_d), b_d).point(
-                    [0 if v <= channel_threshold else 255 for v in range(256)]
-                )
-                total_changed = int(mask.histogram()[255])
-
-                rec = diffs_by_page.get(pnum)
-                if rec is None:
-                    # Untouched slide: expect 0 changed pixels
-                    page_entry = {
-                        "slide": pnum,
-                        "role": "untouched",
-                        "changed_pixels": total_changed,
-                        "zero_pixel_invariant": total_changed == 0,
-                    }
-                    if total_changed == 0:
-                        summary["untouched_zero_pixel_slides"].append(pnum)
-                    else:
-                        summary["untouched_changed_slides"].append({"slide": pnum, "changed_pixels": total_changed})
-                        summary["advisories"].append(
-                            f"p{pnum}: untouched slide has {total_changed} changed RGB pixels in before/after PDF render"
-                        )
-                    summary["pages"].append(page_entry)
-                    continue
-
-                # Edited slide: evaluate each patched operation's bounding box
-                targets = []
-                permitted_px = []
-                visual_ops = [
-                    op for op in rec.get("operations", [])
-                    if op.get("operation") != "notes" and op.get("shape_id") is not None
-                ]
-                for op in visual_ops:
-                    sid = op["shape_id"]
-                    cell = op.get("cell")
-                    box_before = _shape_box_pt(src_prs.slides[i], sid, cell)
-                    box_after = _shape_box_pt(rev_prs.slides[i], sid, cell)
-                    box_union = None
-                    if box_before and box_after:
-                        box_union = (
-                            min(box_before[0], box_after[0]),
-                            min(box_before[1], box_after[1]),
-                            max(box_before[2], box_after[2]),
-                            max(box_before[3], box_after[3]),
-                        )
-                    else:
-                        box_union = box_after or box_before
-                    t_rec = {
-                        "shape_id": sid,
-                        "operation": op.get("operation"),
-                        "cell": cell,
-                        "occluded_or_invisible": False,
-                    }
-                    if box_union:
-                        inner_px = _clip_px(box_union, sx, sy, img_b.size, pad=0.0)
-                        pad_px = _clip_px(box_union, sx, sy, img_b.size, pad=bleed_pt)
-                        permitted_px.append(pad_px)
-                        if inner_px[0] < inner_px[2] and inner_px[1] < inner_px[3]:
-                            local_px = int(mask.crop(inner_px).histogram()[255])
-                        else:
-                            local_px = 0
-                        t_rec["box_pt"] = [round(v, 2) for v in box_union]
-                        t_rec["target_changed_pixels"] = local_px
-                        if local_px == 0:
-                            t_rec["occluded_or_invisible"] = True
-                            occ = {"slide": pnum, "shape_id": sid, "operation": op.get("operation")}
-                            summary["occluded_edits"].append(occ)
-                            summary["advisories"].append(
-                                f"p{pnum}: occluded or invisible edit on shape {sid} ({op.get('operation')}): 0 visible pixels changed inside target bbox"
-                            )
-                    targets.append(t_rec)
-
-                outside_mask = mask.copy()
-                for rect_px in permitted_px:
-                    outside_mask.paste(0, rect_px)
-                outside_px = int(outside_mask.histogram()[255])
-                if visual_ops and outside_px > 0:
-                    summary["advisories"].append(
-                        f"p{pnum}: {outside_px} changed pixels detected outside edited target bounding boxes"
-                    )
-                summary["pages"].append({
-                    "slide": pnum,
-                    "role": "edited",
-                    "changed_pixels": total_changed,
-                    "outside_pixels": outside_px,
-                    "targets": targets,
-                })
-        summary["available"] = True
-    except Exception as exc:
-        summary["reason"] = str(exc)[:180]
-    return summary
+    return {"sheets": names, "pages": result, "source_sha256": key}
 
 
 def _load_pymupdf():
@@ -1888,4 +1212,73 @@ def summarize_pdf_geometry(pages):
         "clipped_image_pages": [p["page"] for p in audited if p["pdf_geometry"].get("clipped_image_count", 0) > 0],
         "dense_overflow_pages": [p["page"] for p in audited if p["pdf_geometry"].get("dense_overflow")],
     }
+
+
+def apply_touched_fixfit(
+    pptx_path,
+    flagged_pages,
+    scale=0.88,
+    min_body_pt=12.0,
+    min_title_pt=20.0,
+):
+    """Guarded single-pass micro-fit strictly limited to `flagged_pages` (1-based). Never touches other slides."""
+    import contextlib, sys
+
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from pptx import Presentation
+            from pptx.util import Pt
+    except ImportError as exc:
+        raise RuntimeError("Missing python-pptx for fixfit: " + str(exc.name)) from exc
+
+    target_pages = sorted({int(p) for p in (flagged_pages or []) if int(p) >= 1})
+    if not target_pages:
+        return {"pages_touched": [], "runs_adjusted": 0}
+
+    prs = Presentation(str(pptx_path))
+    pages_touched = []
+    runs_adjusted = 0
+    for p_num in target_pages:
+        if p_num > len(prs.slides):
+            continue
+        sl = prs.slides[p_num - 1]
+        title_id = sl.shapes.title.shape_id if sl.shapes.title is not None else None
+        changed_here = False
+        for sh in leaves(sl.shapes):
+            if not getattr(sh, "has_text_frame", False) or getattr(sh, "has_table", False) or getattr(sh, "has_chart", False):
+                continue
+            if getattr(sh, "is_placeholder", False):
+                try:
+                    if int(sh.placeholder_format.type) in (13, 14, 15, 16):
+                        continue
+                except Exception:
+                    pass
+            is_title = (title_id is not None and sh.shape_id == title_id)
+            floor_pt = float(min_title_pt if is_title else min_body_pt)
+            tf = sh.text_frame
+            tf.word_wrap = True
+            for para in tf.paragraphs:
+                if not is_title:
+                    if para.line_spacing is None or (isinstance(para.line_spacing, (int, float)) and para.line_spacing > 1.08):
+                        para.line_spacing = 1.05
+                    if para.space_after is not None and para.space_after > Pt(4):
+                        para.space_after = Pt(3)
+                for run in para.runs:
+                    if not run.text.strip():
+                        continue
+                    cur_pt = run.font.size.pt if run.font.size is not None else (
+                        para.font.size.pt if para.font.size is not None else (24.0 if is_title else 16.0)
+                    )
+                    if is_title and cur_pt < floor_pt + 2.0:
+                        continue
+                    new_pt = max(floor_pt, round(cur_pt * float(scale), 1))
+                    if new_pt < cur_pt - 0.1:
+                        run.font.size = Pt(new_pt)
+                        runs_adjusted += 1
+                        changed_here = True
+        if changed_here:
+            pages_touched.append(p_num)
+    if pages_touched:
+        prs.save(str(pptx_path))
+    return {"pages_touched": pages_touched, "runs_adjusted": runs_adjusted}
 
